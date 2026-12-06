@@ -1,0 +1,25 @@
+// Run: node tests/compare.test.js
+global.esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const L = require('../src/lab.js'); let ok = true;
+const t = (n, c) => { console.log((c ? 'PASS ' : 'FAIL ') + n); ok = ok && !!c; };
+const R = (cols, rows) => ({kind: 'rows', cols, rows});
+let d = L.diffRows(R(['a'], [[1], [2], [9]]), R(['a'], [[1], [2], [3]]), false);
+t('1 missing 1 extra 2 same', d.missing === 1 && d.extra === 1 && d.same === 2 && d.wState[2] === 'missing' && d.uState[2] === 'extra');
+d = L.diffRows(R(['a'], [[1], [1]]), R(['a'], [[1]]), false);
+t('duplicate counted as extra', d.extra === 1 && d.missing === 0);
+d = L.diffRows(R(['a'], [[2], [1]]), R(['a'], [[1], [2]]), true);
+t('order flagged as moved', d.moved === 2 && d.missing === 0);
+d = L.diffRows(R(['a'], [[2], [1]]), R(['a'], [[1], [2]]), false);
+t('unordered ignores order', d.moved === 0);
+let u = R(['n', 'd'], [['A', 1]]), w = R(['n', 'd'], [['A', 1], ['B', null]]);
+let tips = L.diagnose(u, w, L.diffRows(u, w, false));
+t('NULL missing -> LEFT JOIN tip', tips.some(x => /LEFT JOIN/.test(x)));
+u = R(['n'], [['A'], ['A']]); w = R(['n'], [['A']]);
+tips = L.diagnose(u, w, L.diffRows(u, w, false));
+t('duplicate extra -> DISTINCT tip', tips.some(x => /DISTINCT/.test(x)));
+u = R(['n', 'd'], [['A', 2], ['B', 1]]); w = R(['n', 'd'], [['A', 1], ['B', 2]]);
+tips = L.diagnose(u, w, L.diffRows(u, w, false));
+t('mispaired -> ON tip', tips.some(x => /ON/.test(x)));
+t('column count tip', L.diagnose(R(['a'], []), R(['a', 'b'], []), {})[0].includes('column'));
+t('no solution SQL in tips', !tips.join().toLowerCase().includes('select '));
+process.exit(ok ? 0 : 1);

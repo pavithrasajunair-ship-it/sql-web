@@ -229,6 +229,81 @@ function gradeQuest(q, db, res) {
   const lastRows = [...res.results].reverse().find(r => r.kind === 'rows');
   return compare(lastRows, w.results[w.results.length - 1], q.ordered);
 }
+
+// ---- Result Comparison: expected vs learner output, row by row (never shows the solution SQL) ----
+let cmpOnly = false;
+const rowKey = r => r.map(norm).join('\u0001');
+function gradeDetail(q, db, res) {
+  const want = freshDb(q.db);
+  if (q.check) {
+    if (!res.results.length || res.results.every(r => r.kind === 'rows')) return null;
+    const u = SQLEngine.run(db, q.check);
+    SQLEngine.run(want, q.sol);
+    return {user: u.results[0], want: SQLEngine.run(want, q.check).results[0], ordered: true, check: true};
+  }
+  const w = SQLEngine.run(want, q.sol);
+  const lastRows = [...res.results].reverse().find(r => r.kind === 'rows');
+  return {user: lastRows, want: w.results[w.results.length - 1], ordered: !!q.ordered};
+}
+function diffRows(user, want, ordered) {
+  const uk = user.rows.map(rowKey), wk = want.rows.map(rowKey), pool = new Map();
+  uk.forEach((k, i) => { if (!pool.has(k)) pool.set(k, []); pool.get(k).push(i); });
+  const wState = wk.map(() => 'missing'), uState = uk.map(() => 'extra');
+  wk.forEach((k, i) => { const l = pool.get(k); if (l && l.length) { uState[l.shift()] = 'same'; wState[i] = 'same'; } });
+  const missing = wState.filter(x => x === 'missing').length, extra = uState.filter(x => x === 'extra').length;
+  let moved = 0;
+  if (ordered && !missing && !extra) uk.forEach((k, i) => { if (k !== wk[i]) { uState[i] = 'moved'; wState[i] = 'moved'; moved++; } });
+  return {wState, uState, missing, extra, moved, same: wState.filter(x => x === 'same').length};
+}
+function diagnose(user, want, d) {
+  const tips = [], names = i => want.cols.slice().filter((_, k) => i.includes(k)).map(c => `<b>${esc(c)}</b>`).join(', ');
+  if (user.cols.length !== want.cols.length) return [`Your result has ${user.cols.length} column(s); the task expects ${want.cols.length}. Compare the column headers in both tables.`];
+  if (!d.missing && !d.extra) return d.moved ? [`Every row is right, but ${d.moved} sit in a different position. Check <b>ORDER BY</b> (column, ASC / DESC, tie-breakers).`] : [];
+  const missRows = want.rows.filter((_, i) => d.wState[i] === 'missing'), extraRows = user.rows.filter((_, i) => d.uState[i] === 'extra');
+  const nullCols = rows => rows.length ? want.cols.map((_, c) => c).filter(c => rows.every(r => r[c] === null)) : [];
+  const okKeys = new Set(user.rows.filter((_, i) => d.uState[i] === 'same').map(rowKey));
+  if (!user.rows.length) tips.push('Your query returned <b>no rows</b>. A WHERE condition may never be true, or a JOIN\'s ON condition may match nothing.');
+  if (d.missing && !d.extra) {
+    tips.push(`<b>${d.missing}</b> expected row(s) are missing, so your query filters out too much. Re-check WHERE operators (&gt; vs &gt;=, AND vs OR) and the JOIN type.`);
+    const nc = nullCols(missRows);
+    if (nc.length) tips.push(`The missing rows have NULL in ${names(nc)}. That happens for rows with no match. An INNER JOIN drops them; a LEFT JOIN keeps them.`);
+  } else if (d.extra && !d.missing) {
+    tips.push(`<b>${d.extra}</b> row(s) appear that should not be there, so your query is too loose.`);
+    if (extraRows.length && extraRows.every(r => okKeys.has(rowKey(r)))) tips.push('Each extra row repeats a row that is already correct. A JOIN is probably multiplying rows, or <b>DISTINCT</b> / <b>GROUP BY</b> is missing.');
+    else tips.push('Check for a missing WHERE filter, or a JOIN without a proper ON condition (that makes every row pair up with every other).');
+    const nc = nullCols(extraRows);
+    if (nc.length) tips.push(`The extra rows have NULL in ${names(nc)}. Filter them with <b>IS NOT NULL</b>, or check whether a LEFT JOIN is needed.`);
+  } else {
+    tips.push(`<b>${d.missing}</b> expected row(s) are missing and <b>${d.extra}</b> unexpected row(s) appear: some rows are right, but your query picks others wrongly.`);
+    const colSig = (rows, c) => rows.map(r => norm(r[c])).sort().join('\u0002');
+    const bad = want.cols.map((_, c) => c).filter(c => colSig(user.rows, c) !== colSig(want.rows, c));
+    if (bad.length) tips.push(`Values differ in ${names(bad)}. Check you selected the right column, and any calculation, aggregate or rounding.`);
+    else tips.push('Every column has the right values, but they are paired with the wrong rows. This usually means a JOIN <b>ON</b> condition links the wrong columns.');
+  }
+  return tips;
+}
+function cmpTable(r, st, ord) {
+  const mark = {same: '=', missing: '−', extra: '+', moved: '↕'}, lab = {same: 'Matches', missing: 'Missing from your output', extra: 'Extra row', moved: 'Right row, wrong position'};
+  const rows = r.rows.slice(0, 200);
+  return `<div class="res-wrap"><table class="res cmp-t"><thead><tr><th class="cmp-g"><span class="sr">row</span></th>${r.cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map((x, i) => `<tr class="cmp-${st[i]}"><td class="cmp-g" title="${lab[st[i]]}"><span class="cmp-m">${mark[st[i]]}</span><span class="sr">${lab[st[i]]}</span></td>${x.map(v => `<td>${cell(v)}</td>`).join('')}</tr>`).join('') || `<tr><td class="cmp-g"></td><td class="cmp-empty" colspan="${r.cols.length || 1}">(no rows)</td></tr>`}</tbody></table></div>${r.rows.length > 200 ? '<div class="res-meta">showing first 200 rows</div>' : ''}`;
+}
+function compareHtml(q, db, res) {
+  const g = gradeDetail(q, db, res);
+  if (!g || !g.user || g.user.kind !== 'rows' || !g.want || g.want.kind !== 'rows') return '';
+  const {user, want, ordered} = g, colsOk = user.cols.length === want.cols.length;
+  const d = colsOk ? diffRows(user, want, ordered) : {wState: want.rows.map(() => 'same'), uState: user.rows.map(() => 'same'), missing: 0, extra: 0, moved: 0, same: 0};
+  const tips = diagnose(user, want, d);
+  const chips = colsOk ? `<span class="cmp-chip same">${d.same} matching</span><span class="cmp-chip missing">${d.missing} missing</span><span class="cmp-chip extra">${d.extra} extra</span>${d.moved ? `<span class="cmp-chip moved">${d.moved} out of order</span>` : ''}` : `<span class="cmp-chip extra">${user.cols.length} vs ${want.cols.length} columns</span>`;
+  return `<section class="cmp${cmpOnly ? ' cmp-only' : ''}" aria-label="Result comparison">
+    <div class="cmp-head"><h3>Result comparison</h3><div class="cmp-chips">${chips}</div>${colsOk ? `<button class="btn cmp-toggle" data-action="cmpdiff" aria-pressed="${cmpOnly}">${cmpOnly ? 'Show all rows' : 'Show differences only'}</button>` : ''}</div>
+    <div class="cmp-grid">
+      <div class="cmp-panel exp"><div class="cmp-title">${g.check ? 'Expected data after your change' : 'Expected output'} <span>${want.rows.length} row${want.rows.length === 1 ? '' : 's'}</span></div>${cmpTable(want, d.wState)}</div>
+      <div class="cmp-panel got"><div class="cmp-title">${g.check ? 'Your data after your change' : 'Your output'} <span>${user.rows.length} row${user.rows.length === 1 ? '' : 's'}</span></div>${cmpTable(user, d.uState)}</div>
+    </div>
+    <div class="cmp-legend"><span class="cmp-chip missing">− missing from yours</span><span class="cmp-chip extra">+ extra in yours</span>${ordered ? '<span class="cmp-chip moved">↕ wrong position</span>' : ''}<span class="cmp-chip same">= matches</span></div>
+    ${tips.length ? `<div class="cmp-tips"><b>Where to look</b><ul>${tips.map(t => `<li>${t}</li>`).join('')}</ul></div>` : ''}
+  </section>`;
+}
 const rankOf = xp => RANKS.filter(r => xp >= r[0]).pop();
 
 function schemaHtml(n) {
@@ -295,7 +370,7 @@ function labRun() {
     if (soft.length) out += `<div class="lab-hint">💡 <ul>${soft.map(h => `<li>${esc(h)}</li>`).join('')}</ul></div>`;
     if (q) {
       const bad = gradeQuest(q, db, res);
-      if (bad) out += `<div class="lab-err">Not quite yet. ${esc(bad)}</div>`;
+      if (bad) out += `<div class="lab-err">Not quite yet. ${esc(bad)}</div>` + compareHtml(q, db, res);
       else {
         const first = !lab.solved[q.id], used = lab.used[q.id] || 0, stars = used === 0 ? 3 : used < 3 ? 2 : 1;
         const gain = first ? Math.max(5, LVL_XP[q.lvl] - used * 5) : 0, before = rankOf(lab.xp)[1];
@@ -318,8 +393,9 @@ const LAB_ACTIONS = {
   labopen: d => { lab.open = d.id; lab.tab = 'quests'; labOut = ''; save(); renderLab(); root.scrollTop = 0; },
   labback: () => { lab.open = null; labOut = ''; save(); renderLab(); },
   labrun: () => labRun(),
+  cmpdiff: () => { cmpOnly = !cmpOnly; const c = $('.cmp'); if (c) c.classList.toggle('cmp-only', cmpOnly); const b = $('.cmp-toggle'); if (b) { b.setAttribute('aria-pressed', cmpOnly); b.textContent = cmpOnly ? 'Show all rows' : 'Show differences only'; } labOut = $('#lab-out').innerHTML; },
   labhint: () => { const q = QUESTS.find(x => x.id === lab.open); lab.used[q.id] = Math.min(3, (lab.used[q.id] || 0) + 1); const t = $('#lab-sql'); if (t) lab.drafts[labKey()] = t.value; save(); renderLab(); },
   labsol: () => { const q = QUESTS.find(x => x.id === lab.open); lab.drafts[labKey()] = q.sol + ';'; labOut = '<div class="lab-hint">👀 Solution loaded in the editor. Press Run to see it work. Try to understand each part!</div>'; save(); renderLab(); },
   labreset: () => { if (!confirm('Reset this database to its original data? Your changes will be lost.')) return; try { const all = JSON.parse(localStorage.getItem(PLAY_KEY) || '{}'); delete all[lab.db]; localStorage.setItem(PLAY_KEY, JSON.stringify(all)); } catch (e) { /* ignore */ } labOut = '<div class="lab-ok">✔ Database reset</div>'; renderLab(); },
 };
-if (typeof module !== 'undefined' && module.exports) module.exports = {SQLHints, SEEDS, QUESTS, freshDb, gradeQuest, compare, gradeSql};
+if (typeof module !== 'undefined' && module.exports) module.exports = {SQLHints, SEEDS, QUESTS, freshDb, gradeQuest, compare, gradeSql, diffRows, diagnose, gradeDetail};
